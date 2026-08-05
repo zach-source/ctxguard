@@ -1,0 +1,9 @@
+# Build artifacts
+/bin/
+/ctxguard
+/result
+/result-*
+
+# Go test/coverage output
+*.out
+*.test

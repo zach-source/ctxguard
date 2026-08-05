@@ -1,0 +1,239 @@
+package hook
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func pre(t *testing.T, tool string, input map[string]any) string {
+	t.Helper()
+	return PreToolUse(Payload{ToolName: tool, ToolInput: input})
+}
+
+func TestBlocksCredentialFiles(t *testing.T) {
+	for _, path := range []string{
+		"/repo/.env", ".env.production", "~/.ssh/id_ed25519",
+		"/etc/ssl/private/server.key", "certs/client.pem", "~/.aws/credentials",
+		"gcp-service-account.json", "/home/me/.netrc", "deploy/secrets.yaml",
+		"~/.kube/config",
+	} {
+		if pre(t, "Read", map[string]any{"file_path": path}) == "" {
+			t.Errorf("Read %s should be blocked", path)
+		}
+	}
+}
+
+func TestBlocksShellRoutesDenyRulesCannotSee(t *testing.T) {
+	for _, cmd := range []string{
+		"cat .env",
+		"grep -r AWS ~/.aws/credentials",
+		"ls -l && cat ../app/.env.local | head",
+		"env",
+		"printenv | sort",
+		"export -p",
+		"security find-generic-password -s foo -w",
+	} {
+		if pre(t, "Bash", map[string]any{"command": cmd}) == "" {
+			t.Errorf("Bash %q should be blocked", cmd)
+		}
+	}
+}
+
+func TestBlocksGrepAndGlobReach(t *testing.T) {
+	if pre(t, "Grep", map[string]any{"pattern": "KEY", "path": "/repo/.env"}) == "" {
+		t.Error("Grep into a .env should be blocked")
+	}
+	if pre(t, "Grep", map[string]any{"pattern": "x", "path": "/repo", "glob": "*.pem"}) == "" {
+		t.Error("a *.pem glob should be blocked")
+	}
+}
+
+// REGRESSION: the pattern is anchored at a path boundary, so ordinary files
+// whose names merely contain a secret-ish word must stay readable. An
+// over-eager blocklist is one the user turns off entirely, which protects
+// nothing.
+func TestDoesNotBlockOrdinaryFiles(t *testing.T) {
+	for _, path := range []string{
+		"home/ztaylor/features/cli/environment.nix",
+		"src/keyring.py",
+		"docs/credentials-howto.md",
+		"app/envelope.ts",
+		"monkey.pem.md",
+		".env.example",
+		"config/secrets.yaml.sample",
+	} {
+		if reason := pre(t, "Read", map[string]any{"file_path": path}); reason != "" {
+			t.Errorf("Read %s must be allowed, got %q", path, reason)
+		}
+	}
+}
+
+func TestDoesNotBlockLegitimateCommands(t *testing.T) {
+	for _, cmd := range []string{
+		"env FOO=1 make test", // sets a variable, prints nothing
+		"nix develop --command env FOO=bar ./run.sh",
+		"op read 'op://Private/GitHub Token/token'", // the sanctioned path
+		"git status",
+	} {
+		if reason := pre(t, "Bash", map[string]any{"command": cmd}); reason != "" {
+			t.Errorf("Bash %q must be allowed, got %q", cmd, reason)
+		}
+	}
+}
+
+func TestAllowListExempts(t *testing.T) {
+	if pre(t, "Read", map[string]any{"file_path": "tests/fixtures/.env"}) == "" {
+		t.Fatal("a fixture .env is blocked by default")
+	}
+	t.Setenv("CTXGUARD_ALLOW", "tests/fixtures/")
+	if reason := pre(t, "Read", map[string]any{"file_path": "tests/fixtures/.env"}); reason != "" {
+		t.Errorf("CTXGUARD_ALLOW must exempt the path, got %q", reason)
+	}
+}
+
+func TestRefusalNamesTheAlternative(t *testing.T) {
+	msg := RefusalMessage(pre(t, "Read", map[string]any{"file_path": ".env"}))
+	if !strings.Contains(msg, "op read") {
+		t.Errorf("a block must point somewhere, or the model retries another way: %q", msg)
+	}
+}
+
+func TestEventInference(t *testing.T) {
+	if got := (Payload{ToolResponse: json.RawMessage(`{}`)}).Event(); got != "PostToolUse" {
+		t.Errorf("a payload with a tool_response is PostToolUse, got %s", got)
+	}
+	if got := (Payload{ToolName: "Read"}).Event(); got != "PreToolUse" {
+		t.Errorf("a payload without one is PreToolUse, got %s", got)
+	}
+	if got := (Payload{HookEventName: "PostToolUse"}).Event(); got != "PostToolUse" {
+		t.Errorf("hook_event_name is authoritative, got %s", got)
+	}
+}
+
+// ---- redaction ----------------------------------------------------------
+
+// stub reports exactly the findings it is given. Real gitleaks decides what
+// counts as a secret; that is its job and testing it here would only pin down
+// its rule set. This pins down ours - ordering, replacement, failure paths.
+type stub []string
+
+func (s stub) Secrets(string) []string { return []string(s) }
+
+func redact(t *testing.T, response string, scanner Scanner) Redaction {
+	t.Helper()
+	return PostToolUse(json.RawMessage(response), scanner)
+}
+
+func TestRedactsAndPreservesTheRest(t *testing.T) {
+	r := redact(t, `{"stdout":"connecting...\nTOKEN=s3cr3t\ndone\n","stderr":""}`, stub{"s3cr3t"})
+	out := string(r.Updated)
+	if strings.Contains(out, "s3cr3t") {
+		t.Fatalf("the secret must be gone: %s", out)
+	}
+	if !strings.Contains(out, "connecting") || !strings.Contains(out, "done") {
+		t.Errorf("surrounding output must survive: %s", out)
+	}
+	if !strings.Contains(out, "[redacted:") || r.Count != 1 {
+		t.Errorf("expected one hash token, got %s (count=%d)", out, r.Count)
+	}
+}
+
+func TestRedactsEveryOccurrenceAndNestedFields(t *testing.T) {
+	r := redact(t, `{"stdout":"A B A","file":{"content":"A"}}`, stub{"A"})
+	if strings.Count(string(r.Updated), "[redacted:") != 3 {
+		t.Errorf("every occurrence, nested included: %s", r.Updated)
+	}
+}
+
+// REGRESSION: findings overlap - a bare key is often reported alongside the
+// longer string containing it. Replacing the short one first leaves a mangled
+// fragment of the long one, with part of the secret still visible.
+func TestLongestFindingIsReplacedFirst(t *testing.T) {
+	inner, outer := "abc123SECRET", "user:abc123SECRET@host"
+	r := redact(t, `{"stdout":"url=postgres://`+outer+`/db"}`, stub{inner, outer})
+	if strings.Contains(string(r.Updated), "abc123") {
+		t.Errorf("no fragment may survive: %s", r.Updated)
+	}
+}
+
+func TestStableHashAndSalt(t *testing.T) {
+	a := string(redact(t, `{"stdout":"X"}`, stub{"X"}).Updated)
+	b := string(redact(t, `{"stdout":"p X s"}`, stub{"X"}).Updated)
+	if !strings.Contains(b, strings.TrimSuffix(strings.TrimPrefix(a, `{"stdout":"`), `"}`)) {
+		t.Errorf("the same secret must hash the same: %s vs %s", a, b)
+	}
+	if c := string(redact(t, `{"stdout":"Y"}`, stub{"Y"}).Updated); c == a {
+		t.Error("different secrets must not share a token")
+	}
+	t.Setenv("CTXGUARD_SALT", "machine-42")
+	if salted := string(redact(t, `{"stdout":"X"}`, stub{"X"}).Updated); salted == a {
+		t.Error("CTXGUARD_SALT must change the token")
+	}
+}
+
+func TestCleanOutputIsUntouched(t *testing.T) {
+	if r := redact(t, `{"stdout":"all tests passed"}`, stub{}); r.Updated != nil {
+		t.Errorf("clean output must pass through, got %s", r.Updated)
+	}
+}
+
+func TestDisableOptsOut(t *testing.T) {
+	t.Setenv("CTXGUARD_DISABLE_REDACT", "1")
+	if r := redact(t, `{"stdout":"X"}`, stub{"X"}); r.Updated != nil || r.Count != 0 {
+		t.Error("CTXGUARD_DISABLE_REDACT=1 must pass output through")
+	}
+}
+
+// REGRESSION: redacting must never hand back corrupt JSON. A finding that
+// straddles the serialization's own quoting would do exactly that (a lone
+// quote is the degenerate version), so the hook keeps the original and warns.
+func TestCorruptingReplacementIsRefused(t *testing.T) {
+	r := redact(t, `{"stdout":"value","note":"x"}`, stub{`"`})
+	if r.Updated != nil {
+		t.Fatalf("a corrupting replacement must not be emitted: %s", r.Updated)
+	}
+	if !r.Failed || !strings.Contains(r.FailureMessage(), "sensitive") {
+		t.Error("...but the leak must still be announced")
+	}
+}
+
+func TestOutputContract(t *testing.T) {
+	out, err := redact(t, `{"stdout":"X"}`, stub{"X"}).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		HookSpecificOutput struct {
+			HookEventName     string          `json:"hookEventName"`
+			UpdatedToolOutput json.RawMessage `json:"updatedToolOutput"`
+		} `json:"hookSpecificOutput"`
+		SystemMessage string `json:"systemMessage"`
+	}
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.HookSpecificOutput.HookEventName != "PostToolUse" {
+		t.Errorf("wrong event name: %s", body.HookSpecificOutput.HookEventName)
+	}
+	if len(body.HookSpecificOutput.UpdatedToolOutput) == 0 || body.SystemMessage == "" {
+		t.Errorf("output must carry the result and tell the user: %s", out)
+	}
+}
+
+// The real scanner, exercised once: synthesised secrets, never real ones -
+// gitleaks allowlists the vendors' own documentation samples, so a hardcoded
+// "example" key would test nothing.
+func TestGitleaksFindsAndIgnores(t *testing.T) {
+	g, err := NewGitleaks()
+	if err != nil {
+		t.Skipf("gitleaks unavailable: %v", err)
+	}
+	slack := "xoxb-123456789012-123456789012-" + strings.Repeat("aB3x", 6)
+	if got := g.Secrets("SLACK_TOKEN=" + slack); len(got) == 0 {
+		t.Errorf("a slack bot token should be detected")
+	}
+	if got := g.Secrets("the quick brown fox jumps over the lazy dog"); len(got) != 0 {
+		t.Errorf("prose must not be flagged: %v", got)
+	}
+}
