@@ -21,9 +21,34 @@ var secretPaths = regexp.MustCompile(`(?i)(^|/)(` +
 	`|id_(rsa|dsa|ecdsa|ed25519)` +
 	// `*` so a Grep glob like "*.pem" is caught, not just a literal name
 	`|[\w.*-]+\.(pem|key|p12|pfx|jks|keystore|kdbx)` +
-	`|kubeconfig|\.kube/config` +
+	// .kube/ files are matched by location instead - see kubeCredential
+	`|([\w.-]+\.)?kubeconfig` +
 	`|secrets?\.(ya?ml|json|toml|env)` +
 	`)$`)
+
+// kubeDir locates a .kube directory anywhere in a path.
+var kubeDir = regexp.MustCompile(`(^|/)\.kube/`)
+
+// kubeNotCredential are the entries under .kube that hold no credential: the
+// API discovery caches, and the context names kubectx/kubens remember.
+var kubeNotCredential = map[string]bool{
+	"cache": true, "http-cache": true, "kubectx": true, "kubens": true,
+}
+
+// kubeCredential reports whether path is inside a .kube directory, which by
+// convention makes it a kubeconfig. Matching on location rather than on name
+// is what catches a multi-cluster layout: one file per cluster, named for the
+// cluster and often with no extension at all (.kube/prod, .kube/k0s-staging.yaml,
+// .kube/zcloud-edge-01). Every one of those is a full credential and no naming
+// rule finds them.
+func kubeCredential(path string) bool {
+	loc := kubeDir.FindStringIndex(path)
+	if loc == nil {
+		return false
+	}
+	top, _, _ := strings.Cut(path[loc[1]:], "/")
+	return top != "" && !kubeNotCredential[top]
+}
 
 // .env.example and friends are templates - blocking them is pure friction.
 var templateSuffix = regexp.MustCompile(`(?i)\.(example|sample|template|dist|tmpl)$`)
@@ -38,6 +63,10 @@ var commandPatterns = []struct {
 	{regexp.MustCompile(`(^|[;&|]\s*)export\s+-p\b`), "dumps exported variables"},
 	{regexp.MustCompile(`\bsecurity\s+find-(generic|internet)-password\b.*\s-w\b`), "prints a keychain secret"},
 	{regexp.MustCompile(`\bhistory\b\s*($|[;&|>])`), "shell history often contains pasted secrets"},
+	// `kubectl config view` alone redacts the credentials; --raw is the flag
+	// that prints them. Nothing else in the command names a file, so this is
+	// the only place the read can be seen.
+	{regexp.MustCompile(`\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--raw\b`), "prints the kube config credentials in full"},
 }
 
 // Tools whose result is file content the model then sees.
@@ -46,8 +75,64 @@ var readTools = map[string]bool{
 	"NotebookEdit": true, "Grep": true, "Glob": true,
 }
 
-// commandToken splits a shell command into path-ish tokens.
-var commandToken = regexp.MustCompile(`[\w./~$@-]+`)
+// commandToken splits a shell command into path-ish tokens. '=' ':' and the
+// braces are in the set so an assignment (KUBECONFIG=a:b) and a braced
+// reference (${KUBECONFIG}) each stay one token: split apart, the variable
+// NAME reads as a file name and setting a variable looks like reading a file.
+var commandToken = regexp.MustCompile(`[\w./~$@{}=:-]+`)
+
+// plumbing tokens bind a path to a tool that consumes it rather than naming
+// something to read: a VAR=path assignment, or --kubeconfig=path. Any variable
+// name is accepted because an assignment prints nothing whatever it is called;
+// the token that later consumes it is judged on its own.
+//
+// ponytail: that leaves `V=~/.kube/prod cat $V` open, since secretPath knows
+// nothing about V. Closing it means blocking on "a dump verb appears anywhere
+// in a command that also binds a secret path", which fails on the far more
+// common `KUBECONFIG=~/.kube/prod kubectl get pods | head`. The hole is the
+// cheaper mistake, and PostToolUse still redacts what comes back.
+var plumbing = regexp.MustCompile(`^(\w+|--(kubeconfig|config))=`)
+
+// ...and these flags do the same to the token after them.
+var plumbingFlags = map[string]bool{"--kubeconfig": true, "--config": true}
+
+// shellVar matches a variable in every form a command names one: $KUBECONFIG,
+// ${KUBECONFIG}, or bare as in `unset KUBECONFIG`. A variable name is not the
+// file it points at.
+var shellVar = regexp.MustCompile(`^\$?\{?([A-Z][A-Z0-9_]*)\}?$`)
+
+// dumpVerbs copy a whole file into the transcript. A literal path blocks
+// whatever the verb - an unrecognised verb has to fail closed - so this list
+// only has to settle $VAR references, where the verb is the only thing that
+// separates `cat $KUBECONFIG` from `kubectl --kubeconfig $KUBECONFIG get pods`.
+// Pattern-takers (grep, sed, awk) are deliberately absent: `grep -r KUBECONFIG .`
+// searches a repo for the name and prints no credential.
+//
+// ponytail: whole-file readers only. A $VAR read through a verb that is not
+// here gets past; widen the list if one shows up in practice.
+var dumpVerbs = regexp.MustCompile(
+	`(^|[;&|(]\s*|\s)(cat|bat|less|more|head|tail|nl|tac|strings|xxd|od|hexdump|base64|cp)\s`)
+
+// reads reports whether token names a credential whose CONTENTS the command
+// will copy into the transcript, as opposed to one whose PATH it merely hands
+// to a tool. previous is the token before it, which is what makes a bare
+// `--kubeconfig <path>` legible.
+func reads(command, token, previous string) bool {
+	if plumbing.MatchString(token) || plumbingFlags[previous] {
+		return false // bound to a consumer; whatever consumes it is judged separately
+	}
+	if v := shellVar.FindStringSubmatch(token); v != nil {
+		return dumpVerbs.MatchString(command) && secretPath(v[1])
+	}
+	// A colon separates paths in a mount or a KUBECONFIG list, so the parts
+	// are what name a file, not the token.
+	for _, part := range strings.Split(token, ":") {
+		if secretPath(strings.ReplaceAll(part, "~", "")) {
+			return true
+		}
+	}
+	return false
+}
 
 // secretPath reports whether path names a credential file.
 func secretPath(path string) bool {
@@ -58,7 +143,7 @@ func secretPath(path string) bool {
 	if templateSuffix.MatchString(path) {
 		return false
 	}
-	return secretPaths.MatchString(path)
+	return secretPaths.MatchString(path) || kubeCredential(path)
 }
 
 // PreToolUse returns a refusal reason, or "" to let the call through.
@@ -87,10 +172,12 @@ func PreToolUse(p Payload) string {
 		if command == "" || allowed(command) {
 			return ""
 		}
+		previous := ""
 		for _, token := range commandToken.FindAllString(command, -1) {
-			if secretPath(strings.ReplaceAll(token, "~", "")) {
+			if reads(command, token, previous) {
 				return fmt.Sprintf("the command reads %s, which holds credentials", token)
 			}
+			previous = token
 		}
 		for _, p := range commandPatterns {
 			if p.re.MatchString(command) {

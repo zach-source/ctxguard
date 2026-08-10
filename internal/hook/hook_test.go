@@ -122,6 +122,25 @@ func TestKubeconfigReadVsReference(t *testing.T) {
 	}
 }
 
+// ':' joined the token charset so a merged KUBECONFIG stays one token. That
+// is also how a docker mount and an scp target are written, and there the
+// parts are what name a file.
+func TestColonSeparatedPaths(t *testing.T) {
+	if reason := pre(t, "Bash", map[string]any{
+		"command": "KUBECONFIG=~/.kube/ctx1:~/.kube/ctx2 kubectl get pods",
+	}); reason != "" {
+		t.Errorf("merging two kube configs prints neither, got %q", reason)
+	}
+	for _, cmd := range []string{
+		"docker run -v ~/.aws/credentials:/creds alpine",
+		"scp host:~/.ssh/id_rsa .",
+	} {
+		if pre(t, "Bash", map[string]any{"command": cmd}) == "" {
+			t.Errorf("Bash %q should be blocked; a colon must not hide the path", cmd)
+		}
+	}
+}
+
 // Multi-cluster setups keep one file per cluster under ~/.kube, named for the
 // cluster and often with no extension. Every one is a full credential, and no
 // naming rule catches them - only the location does. The exceptions are the
