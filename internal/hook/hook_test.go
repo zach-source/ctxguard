@@ -122,6 +122,37 @@ func TestKubeconfigReadVsReference(t *testing.T) {
 	}
 }
 
+// kubeconfig was not the only entry the confusion reached. Three
+// alternatives in secretPaths can match a token with no dot and no slash -
+// credentials, id_rsa and friends, kubeconfig - which is exactly the shape of
+// a shell variable name, and every entry can appear in a plumbing position.
+// The fix is not keyed on kube, so it has to hold for these too.
+func TestReadVsReferenceIsNotKubeSpecific(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+	}{
+		{"unset CREDENTIALS", false},
+		{"unset ID_RSA", false},
+		{"echo ${CREDENTIALS}", false},
+		{"cat $CREDENTIALS", true},
+		{"head $ID_RSA", true},
+		{"AWS_SHARED_CREDENTIALS_FILE=~/.aws/credentials aws s3 ls", false},
+		{"npm --config ~/.npmrc ls", false},
+		// the same files, read rather than referenced
+		{"cat ~/.aws/credentials", true},
+		{"cat ~/.npmrc", true},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q reads a credential and must be blocked", c.cmd)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q only references one, got %q", c.cmd, reason)
+		}
+	}
+}
+
 // ':' joined the token charset so a merged KUBECONFIG stays one token. That
 // is also how a docker mount and an scp target are written, and there the
 // parts are what name a file.
