@@ -82,6 +82,78 @@ func TestDoesNotBlockLegitimateCommands(t *testing.T) {
 	}
 }
 
+// The pair ctxguard cannot currently tell apart: a command that READS a
+// kubeconfig copies credentials into the transcript permanently, while a
+// command that hands the same path to kubectl prints nothing at all. Both
+// mention the file, so a blocklist that only asks "is any token a secret
+// path?" gets one of them wrong whichever way it answers. It has to look at
+// the verb, and at the position the path appears in.
+func TestKubeconfigReadVsReference(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+		why   string
+	}{
+		// Reference: the path is plumbing, consumed by a tool that prints nothing.
+		{"KUBECONFIG=.kube/ctx1 kubectl get pods", false, "setting the variable is not reading the file"},
+		{"export KUBECONFIG=$HOME/.kube/ctx1; kubectl top nodes", false, "exporting it is not reading it either"},
+		{"KUBECONFIG=.kube/ctx1 kubectl config current-context", false, "current-context prints a name, not a credential"},
+		{"kubectl --kubeconfig ~/.kube/ctx1 get pods", false, "--kubeconfig hands a path to a consumer"},
+		// The same command with the conventional filename. It passes today only
+		// because "ctx1" happens to match nothing - the flag has to be what
+		// allows it, or the fix is still keyed on the name.
+		{"kubectl --kubeconfig ~/.kube/config get pods", false, "--kubeconfig hands over a path whatever it is named"},
+		{"unset KUBECONFIG", false, "naming a variable is not reading the file it points at"},
+		{"echo ${KUBECONFIG}", false, "printing the path is not printing the contents"},
+
+		// Read: the bytes land in the transcript.
+		{"cat ~/.kube/ctx1", true, "cat prints the credential"},
+		{"less ~/.kube/ctx1", true, "less prints the credential"},
+		{`cat "$KUBECONFIG"`, true, "reading through the variable is still reading"},
+		{"KUBECONFIG=.kube/ctx1 kubectl config view --raw", true, "--raw prints every credential in the file"},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q must be blocked - %s", c.cmd, c.why)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q must be allowed (%s), got %q", c.cmd, c.why, reason)
+		}
+	}
+}
+
+// Multi-cluster setups keep one file per cluster under ~/.kube, named for the
+// cluster and often with no extension. Every one is a full credential, and no
+// naming rule catches them - only the location does. The exceptions are the
+// discovery caches and the kubectx/kubens state files, whose contents are a
+// context name and some JSON about API groups.
+func TestKubeDirectoryCoverage(t *testing.T) {
+	for _, c := range []struct {
+		path  string
+		block bool
+	}{
+		{"~/.kube/config", true},
+		{"~/.kube/ctx1", true},
+		{"~/.kube/k0s-staging.yaml", true},
+		{"~/.kube/zcloud-edge-01", true}, // no extension at all
+		{"~/.kube/config.bak.20260408", true},
+		{"~/.kube/agentctl-cftest.kubeconfig", true},
+		{"/tmp/prod.kubeconfig", true}, // and named as one outside ~/.kube
+		{"~/.kube/cache/discovery/example.com_443/serverresources.json", false},
+		{"~/.kube/http-cache/abc123", false},
+		{"~/.kube/kubens/colima", false},
+		{"~/.kube/kubectx", false},
+	} {
+		reason := pre(t, "Read", map[string]any{"file_path": c.path})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Read %s must be blocked, it is a kubeconfig", c.path)
+		case !c.block && reason != "":
+			t.Errorf("Read %s must be allowed, it holds no credential: %q", c.path, reason)
+		}
+	}
+}
+
 func TestAllowListExempts(t *testing.T) {
 	if pre(t, "Read", map[string]any{"file_path": "tests/fixtures/.env"}) == "" {
 		t.Fatal("a fixture .env is blocked by default")
