@@ -1,7 +1,10 @@
 package hook
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -143,7 +146,34 @@ func secretPath(path string) bool {
 	if templateSuffix.MatchString(path) {
 		return false
 	}
-	return secretPaths.MatchString(path) || kubeCredential(path)
+	return (secretPaths.MatchString(path) && !publicCert(path)) || kubeCredential(path)
+}
+
+// certName and keyName judge a .pem file by its base name when the hook
+// cannot read it: installed_cert.pem, fullchain.pem, ca-bundle.pem against
+// privkey.pem and cert-key.pem.
+var (
+	certName = regexp.MustCompile(`(?i)(cert|crt|chain|bundle|(^|[-_.])ca[-_.])`)
+	keyName  = regexp.MustCompile(`(?i)(key|priv|secret)`)
+)
+
+// publicCert reports whether path is a .pem file that holds only
+// certificates. A certificate is public data, so it is not a credential. If
+// the hook can read the file, the content decides: it must have a
+// CERTIFICATE block and no PRIVATE KEY block. If not, the name decides.
+//
+// ponytail: a Bash token is cut at a space, so a path with a space in it is
+// never readable here and only the name decides.
+func publicCert(path string) bool {
+	if !strings.EqualFold(filepath.Ext(path), ".pem") {
+		return false
+	}
+	if body, err := os.ReadFile(path); err == nil {
+		return bytes.Contains(body, []byte("-----BEGIN CERTIFICATE-----")) &&
+			!bytes.Contains(body, []byte("PRIVATE KEY"))
+	}
+	name := filepath.Base(path)
+	return certName.MatchString(name) && !keyName.MatchString(name)
 }
 
 // PreToolUse returns a refusal reason, or "" to let the call through.

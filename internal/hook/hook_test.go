@@ -1,10 +1,23 @@
 package hook
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// The developer shell can set CTXGUARD_ALLOW. Each test that needs it sets it.
+func TestMain(m *testing.M) {
+	os.Unsetenv("CTXGUARD_ALLOW")
+	os.Exit(m.Run())
+}
 
 func pre(t *testing.T, tool string, input map[string]any) string {
 	t.Helper()
@@ -202,6 +215,60 @@ func TestKubeDirectoryCoverage(t *testing.T) {
 			t.Errorf("Read %s must be allowed, it holds no credential: %q", c.path, reason)
 		}
 	}
+}
+
+// A .pem file is a container. A CA certificate holds only public data.
+// If the hook can read the file, the content decides. If not, the name decides.
+// A PRIVATE KEY block in the file always causes a block.
+func TestPublicCertificatesAreNotCredentials(t *testing.T) {
+	dir := t.TempDir()
+	cert := "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----\n"
+	der, err := x509.MarshalPKCS8PrivateKey(must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	write := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, c := range []struct {
+		tool, field, value string
+		block              bool
+	}{
+		// the live false positive: an unreadable path, so the name decides
+		{"Bash", "command", `wc -l "/Library/Application Support/Cloudflare/installed_cert.pem"`, false},
+		{"Bash", "command", `cat /etc/ssl/cert.pem "/Library/Application Support/Cloudflare/installed_cert.pem" > bundle.pem`, false},
+		{"Read", "file_path", "/Library/Application Support/Cloudflare/installed_cert.pem", false},
+		// content decides when the file is readable, whatever its name
+		{"Read", "file_path", write("server.pem", cert), false},
+		{"Read", "file_path", write("chain.pem", cert+cert), false},
+		{"Read", "file_path", write("key.pem", key), true},
+		{"Read", "file_path", write("cert.pem", cert+key), true}, // cert name, key inside
+		{"Bash", "command", "cat " + write("tls.pem", key), true},
+		// unreadable and not named as a certificate: still blocked
+		{"Read", "file_path", "/nonexistent/privkey.pem", true},
+		{"Read", "file_path", "/nonexistent/client.pem", true},
+		{"Read", "file_path", "/nonexistent/cert-key.pem", true},
+	} {
+		reason := pre(t, c.tool, map[string]any{c.field: c.value})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("%s %q holds a private key and must be blocked", c.tool, c.value)
+		case !c.block && reason != "":
+			t.Errorf("%s %q holds only certificates, got %q", c.tool, c.value, reason)
+		}
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }
 
 func TestAllowListExempts(t *testing.T) {
