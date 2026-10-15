@@ -116,27 +116,91 @@ var shellVar = regexp.MustCompile(`^\$?\{?([A-Z][A-Z0-9_]*)\}?$`)
 var dumpVerbs = regexp.MustCompile(
 	`(^|[;&|(]\s*|\s)(cat|bat|less|more|head|tail|nl|tac|strings|xxd|od|hexdump|base64|cp)\s`)
 
-// patternArg finds the filter of jq: the first argument after its flags.
-// `jq .env.FOO settings.json` selects a key and does not read .env.
-// The hook checks the arguments after the filter as paths.
-// A "$" or a backquote in the filter stops the match, so the hook checks it.
-var patternArg = regexp.MustCompile(`(^|[\s;&|(])(jq|yq|gojq)` +
+// quoted is a single-quoted string, or a double-quoted one with no "$",
+// backquote or backslash. The shell expands nothing in it, so it is text.
+const quoted = `'[^']*'|"[^"$` + "`" + `\\]*"`
+
+// patternArg finds the first argument after the flags of jq or grep: a filter
+// or a search pattern. `jq .env.FOO settings.json` selects a key, and
+// `grep -r credentials .` searches for a word. Neither reads the file it names.
+// The hook checks the arguments after the pattern as paths.
+var patternArg = regexp.MustCompile(`(^|[\s;&|(])(jq|yq|gojq|grep|egrep|fgrep|rg|ag)` +
 	`((?:\s+-[\w-]+(?:=\S*)?)*)\s+` +
-	`('[^']*'|"[^"$` + "`" + `\\]*"|[^-\s'"|;&()][^\s'"|;&()]*)`)
+	`(` + quoted + `|[^-\s'"|;&()][^\s'"|;&()]*)`)
 
-// patternFromFile flags make the verb read its pattern from a file. Then the
-// argument is a path.
-var patternFromFile = regexp.MustCompile(`\s(-\w*f|--from-file|--file)(\s|=|$)`)
+// patternFromFile flags make the verb read its pattern from a file, or search
+// the files a glob names. Then the argument is a path.
+var patternFromFile = regexp.MustCompile(`\s(-\w*f|--from-file|--file|-g|--glob|--iglob|--pre)(\s|=|$)`)
 
-// withoutText replaces each argument that is text, not a path, with an empty quoted string.
-// The hook then judges the remaining tokens as before.
+// messageArg finds a message or a prompt: git commit -m, gh --title and
+// --body, claude -p. Only a quoted value is text.
+var messageArg = regexp.MustCompile(`(\bgit\s[^;&|\n]*?\s-a?m|--message|--body|--title|--notes|--prompt` +
+	`|\bclaude(?:\s[^;&|\n]*?)?\s(?:-p|--print))(=|\s+)(` + quoted + `)`)
+
+// heredoc finds the start of a heredoc and its delimiter.
+var heredoc = regexp.MustCompile(`<<-?\s*['"]?(\w+)['"]?`)
+
+// textSinks use a heredoc body as text: cat and tee copy it, git and gh use
+// it as a message.
+var textSinks = map[string]bool{"cat": true, "tee": true, "git": true, "gh": true, "glab": true, "bd": true}
+
+// runsCode finds a verb that can run text as code, such as a script that a
+// heredoc wrote.
+var runsCode = regexp.MustCompile(`(^|[;&|(\n]\s*)(sh|bash|zsh|dash|python[\d.]*|node|ruby|perl|source|eval|xargs|\.)(\s|$)`)
+
+// withoutText replaces each argument that is text, not a path, with an empty
+// quoted string. The hook then judges the remaining tokens as before.
 func withoutText(command string) string {
+	command = withoutHeredocs(command)
+	command = blankArgs(command, messageArg, nil)
 	return blankArgs(command, patternArg, patternFromFile.MatchString)
 }
 
-// blankArgs replaces the last group of each match of re with an empty
-// quoted string. If keep
-// returns true for the text before that group, the match stays.
+// withoutHeredocs removes each heredoc body that goes to a text sink. A pipe
+// after the heredoc marker keeps the body. If the rest of the command can run
+// code, the hook keeps all bodies.
+//
+// ponytail: one heredoc for each line. A second marker on the same line is
+// not found, so the hook checks that body.
+func withoutHeredocs(command string) string {
+	lines := strings.Split(command, "\n")
+	delim := ""
+	for i, line := range lines {
+		if delim != "" {
+			if strings.TrimSpace(line) == delim {
+				delim = ""
+			} else {
+				lines[i] = ""
+			}
+			continue
+		}
+		m := heredoc.FindStringSubmatchIndex(line)
+		if m != nil && !strings.Contains(line[m[1]:], "|") && textSinks[verbBefore(line[:m[0]])] {
+			delim = line[m[2]:m[3]]
+		}
+	}
+	out := strings.Join(lines, "\n")
+	if runsCode.MatchString(out) {
+		return command
+	}
+	return out
+}
+
+// verbBefore returns the verb of the last command in s, after any VAR=value.
+func verbBefore(s string) string {
+	if i := strings.LastIndexAny(s, ";&|(`"); i >= 0 {
+		s = s[i+1:]
+	}
+	for _, f := range strings.Fields(s) {
+		if !plumbing.MatchString(f) {
+			return filepath.Base(f)
+		}
+	}
+	return ""
+}
+
+// blankArgs replaces the last group of each match of re with an empty quoted
+// string. If keep returns true for the text before that group, the match stays.
 func blankArgs(command string, re *regexp.Regexp, keep func(string) bool) string {
 	var b strings.Builder
 	last := 0

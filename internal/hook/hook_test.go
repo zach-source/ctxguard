@@ -289,6 +289,56 @@ func TestJqFilterIsNotAPath(t *testing.T) {
 	}
 }
 
+// A name in text is not a read. These are text: a commit message, a grep
+// pattern, a prompt to another program, a heredoc body that goes to cat or git.
+// The hook checks a heredoc body that goes to an interpreter, because it is code.
+// It also checks a $(...) in a message, because the shell runs it.
+func TestMentionIsNotARead(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+	}{
+		{`git commit -m "keep credentials out of logs"`, false},
+		{`git commit -am 'stop reading ~/.pgpass and .env.local'`, false},
+		{"git commit -m \"$(cat <<'EOF'\nhook: never read ~/.pgpass or .env.local\n\ncredentials stay out\nEOF\n)\"", false},
+		{"cat <<'EOF' > notes.md\nnever cat ~/.pgpass\nEOF", false},
+		{`gh pr create --title "ignore .env.local" --body "credentials are safe"`, false},
+		{"grep -rn credentials internal/", false},
+		{`rg -n '\.env\.' src`, false},
+		{`claude -p "explain why ~/.pgpass is blocked"`, false},
+		// text that runs, or a real read beside the text
+		{`git commit -m "$(cat .env)"`, true},
+		{`git commit -m "ok" && cat ~/.pgpass`, true},
+		{"python3 - <<'EOF'\nprint(open('.env').read())\nEOF", true},
+		{"cat <<'EOF' | sh\ncat ~/.pgpass\nEOF", true},
+		{`bash -c "cat .env"`, true},
+		{"grep KEY .env", true},
+		{"grep -f .env app.log", true},
+		{"cat credentials", true},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q reads a credential and must be blocked", c.cmd)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q only mentions one, got %q", c.cmd, reason)
+		}
+	}
+}
+
+// CTXGUARD_ALLOW comes from the hook environment only. Do not let the command
+// line set it, or the model can exempt itself.
+func TestAllowListIsNotSetFromTheCommand(t *testing.T) {
+	for _, cmd := range []string{
+		"CTXGUARD_ALLOW=.env cat .env",
+		"export CTXGUARD_ALLOW=.pgpass; cat ~/.pgpass",
+	} {
+		if pre(t, "Bash", map[string]any{"command": cmd}) == "" {
+			t.Errorf("Bash %q must be blocked", cmd)
+		}
+	}
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
