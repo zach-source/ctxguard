@@ -116,6 +116,42 @@ var shellVar = regexp.MustCompile(`^\$?\{?([A-Z][A-Z0-9_]*)\}?$`)
 var dumpVerbs = regexp.MustCompile(
 	`(^|[;&|(]\s*|\s)(cat|bat|less|more|head|tail|nl|tac|strings|xxd|od|hexdump|base64|cp)\s`)
 
+// patternArg finds the filter of jq: the first argument after its flags.
+// `jq .env.FOO settings.json` selects a key and does not read .env.
+// The hook checks the arguments after the filter as paths.
+// A "$" or a backquote in the filter stops the match, so the hook checks it.
+var patternArg = regexp.MustCompile(`(^|[\s;&|(])(jq|yq|gojq)` +
+	`((?:\s+-[\w-]+(?:=\S*)?)*)\s+` +
+	`('[^']*'|"[^"$` + "`" + `\\]*"|[^-\s'"|;&()][^\s'"|;&()]*)`)
+
+// patternFromFile flags make the verb read its pattern from a file. Then the
+// argument is a path.
+var patternFromFile = regexp.MustCompile(`\s(-\w*f|--from-file|--file)(\s|=|$)`)
+
+// withoutText replaces each argument that is text, not a path, with an empty quoted string.
+// The hook then judges the remaining tokens as before.
+func withoutText(command string) string {
+	return blankArgs(command, patternArg, patternFromFile.MatchString)
+}
+
+// blankArgs replaces the last group of each match of re with an empty
+// quoted string. If keep
+// returns true for the text before that group, the match stays.
+func blankArgs(command string, re *regexp.Regexp, keep func(string) bool) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range re.FindAllStringSubmatchIndex(command, -1) {
+		v := len(m) - 2 // the last group is the argument
+		if keep != nil && keep(command[m[0]:m[v]]) {
+			continue
+		}
+		b.WriteString(command[last:m[v]])
+		b.WriteString("''")
+		last = m[v+1]
+	}
+	return b.String() + command[last:]
+}
+
 // reads reports whether token names a credential whose CONTENTS the command
 // will copy into the transcript, as opposed to one whose PATH it merely hands
 // to a tool. previous is the token before it, which is what makes a bare
@@ -202,15 +238,16 @@ func PreToolUse(p Payload) string {
 		if command == "" || allowed(command) {
 			return ""
 		}
+		scan := withoutText(command)
 		previous := ""
-		for _, token := range commandToken.FindAllString(command, -1) {
-			if reads(command, token, previous) {
+		for _, token := range commandToken.FindAllString(scan, -1) {
+			if reads(scan, token, previous) {
 				return fmt.Sprintf("the command reads %s, which holds credentials", token)
 			}
 			previous = token
 		}
 		for _, p := range commandPatterns {
-			if p.re.MatchString(command) {
+			if p.re.MatchString(scan) {
 				return "the command " + p.why
 			}
 		}

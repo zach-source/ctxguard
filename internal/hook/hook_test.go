@@ -264,6 +264,31 @@ func TestPublicCertificatesAreNotCredentials(t *testing.T) {
 	}
 }
 
+// The first argument to jq is a filter, not a path. The filter .env.X selects
+// a key. It does not name an .env file. The file arguments after the filter
+// are still paths. With -f, jq reads the filter from a file.
+func TestJqFilterIsNotAPath(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+	}{
+		{"jq -r .env.CTXGUARD_ALLOW settings.json", false},
+		{"jq '.env.CTXGUARD_ALLOW' ~/.claude/settings.json", false},
+		{`cat settings.json | jq -r ".env.FOO // empty"`, false},
+		{"jq . .env", true},
+		{"jq -r .env.FOO .env", true},
+		{"jq -f .env settings.json", true},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q reads a credential and must be blocked", c.cmd)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q only names a jq key, got %q", c.cmd, reason)
+		}
+	}
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
