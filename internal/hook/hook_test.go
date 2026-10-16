@@ -501,3 +501,35 @@ func TestGitleaksFindsAndIgnores(t *testing.T) {
 		t.Errorf("prose must not be flagged: %v", got)
 	}
 }
+
+// GitLab tokens go through the whole path - real scanner, real rewrite - and
+// none of them may survive into the result. Routable PATs are the default
+// format since GitLab 17; the dot-suffixed tail is the part a short-match
+// replacement would leave behind.
+func TestGitlabTokensAreRedacted(t *testing.T) {
+	g, err := NewGitleaks()
+	if err != nil {
+		t.Skipf("gitleaks unavailable: %v", err)
+	}
+	body := "Zq8vR2mK7pL4xN9wT3bY6cH1"
+	tokens := map[string]string{
+		"pat":      "glpat-" + body[:20],
+		"routable": "glpat-" + body + "Fj5d.01" + "k3m9p2q",
+		"runner":   "glrt-" + body[:20],
+		"deploy":   "gldt-" + body[:20],
+		"job":      "glcbt-64_" + body[:20],
+		"feed":     "glft-" + body[:20],
+		"session":  "_gitlab_session=" + strings.ToLower(body[:16]+body[:16]),
+	}
+	for name, tok := range tokens {
+		resp, _ := json.Marshal(map[string]string{"stdout": "remote: token " + tok + "\n"})
+		r := PostToolUse(resp, g)
+		if r.Count == 0 || r.Updated == nil {
+			t.Errorf("%s: %q was not detected", name, tok)
+			continue
+		}
+		if strings.Contains(string(r.Updated), tok) || strings.Contains(string(r.Updated), body[:20]) {
+			t.Errorf("%s: secret survived redaction: %s", name, r.Updated)
+		}
+	}
+}
