@@ -99,6 +99,57 @@ var plumbing = regexp.MustCompile(`^(\w+|--(kubeconfig|config))=`)
 // ...and these flags do the same to the token after them.
 var plumbingFlags = map[string]bool{"--kubeconfig": true, "--config": true}
 
+// contextFlags name a kube context: a key inside the kubeconfig, not a file.
+// Teams often name a context for its file (prod.kubeconfig). Without this,
+// the hook sees `kubectl --context prod.kubeconfig get pods` as a read.
+var contextFlags = map[string]bool{"--context": true, "--kube-context": true}
+
+// kubeTools are the verbs whose context flag takes a context name. Other
+// verbs keep the normal check: `diff --context a b` prints both files.
+//
+// ponytail: a wrapper verb (sudo, watch) hides the kube tool, so its context
+// value gets the normal check. Add verbs here if one shows up in practice.
+var kubeTools = map[string]bool{
+	"kubectl": true, "kubecolor": true, "oc": true, "helm": true,
+	"helmfile": true, "k9s": true, "stern": true, "flux": true, "argocd": true,
+}
+
+// contextGap is the text that can come between a context flag and its value:
+// "=" or blanks, then one optional opening quote. An operator, a redirection,
+// a substitution or a newline does not match, so the next token is not the
+// value of the flag.
+var contextGap = regexp.MustCompile(`^(=|[ \t]+)(["']?)$`)
+
+// bareName reports whether value can be a context name. A value with "/",
+// "~" or "$" is a path or a variable, so the hook still judges it.
+func bareName(value string) bool {
+	return value != "" && !strings.ContainsAny(value, "/~$")
+}
+
+// contextName reports whether the token at cur is the value of a kube context
+// flag. prev is the location of the token before it, or nil. Two forms match:
+// --context=name as one token, and --context name, --context "name" or
+// --context="name" as two tokens.
+func contextName(scan string, prev, cur []int) bool {
+	token := scan[cur[0]:cur[1]]
+	if flag, value, ok := strings.Cut(token, "="); ok && contextFlags[flag] {
+		return kubeTools[verbBefore(scan[:cur[0]])] && bareName(value)
+	}
+	if prev == nil {
+		return false
+	}
+	flag, gap := scan[prev[0]:prev[1]], scan[prev[1]:cur[0]]
+	if f, ok := strings.CutSuffix(flag, "="); ok {
+		flag, gap = f, "="+gap
+	}
+	m := contextGap.FindStringSubmatch(gap)
+	if m == nil || !contextFlags[flag] || !kubeTools[verbBefore(scan[:prev[0]])] || !bareName(token) {
+		return false
+	}
+	// An opening quote needs its closing quote right after the value.
+	return strings.HasPrefix(scan[cur[1]:], m[2])
+}
+
 // shellVar matches a variable in every form a command names one: $KUBECONFIG,
 // ${KUBECONFIG}, or bare as in `unset KUBECONFIG`. A variable name is not the
 // file it points at.
@@ -303,12 +354,16 @@ func PreToolUse(p Payload) string {
 			return ""
 		}
 		scan := withoutText(command)
-		previous := ""
-		for _, token := range commandToken.FindAllString(scan, -1) {
-			if reads(scan, token, previous) {
+		var prev []int
+		for _, loc := range commandToken.FindAllStringIndex(scan, -1) {
+			token, previous := scan[loc[0]:loc[1]], ""
+			if prev != nil {
+				previous = scan[prev[0]:prev[1]]
+			}
+			if !contextName(scan, prev, loc) && reads(scan, token, previous) {
 				return fmt.Sprintf("the command reads %s, which holds credentials", token)
 			}
-			previous = token
+			prev = loc
 		}
 		for _, p := range commandPatterns {
 			if p.re.MatchString(scan) {

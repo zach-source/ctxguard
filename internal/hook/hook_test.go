@@ -185,6 +185,85 @@ func TestColonSeparatedPaths(t *testing.T) {
 	}
 }
 
+// A kube context flag takes a context name, a key in the kubeconfig. Teams
+// often name a context for its file, so the name can look like a secret path.
+// The exemption covers only that one value. A path, a variable, another
+// argument, or a read in another command segment still gets the normal check.
+func TestKubeContextFlag(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+		why   string
+	}{
+		// Default context: no flag, kubectl uses current-context.
+		{"kubectl get pods", false, "default context"},
+		{"KUBECONFIG=~/.kube/ctx1 kubectl get pods -A", false, "default context from a kubeconfig"},
+		{"kubectl config current-context", false, "prints the context name"},
+		{"helm list", false, "default context for helm"},
+
+		// Explicit context, separate and equals forms, quoted and not.
+		{"kubectl --context prod get pods", false, "plain name"},
+		{"kubectl --context=prod get pods", false, "equals form"},
+		{"kubectl --context fake-prod.kubeconfig get pods", false, "a name that looks like a file"},
+		{"kubectl --context=fake-prod.kubeconfig get pods", false, "equals form of the same"},
+		{`kubectl --context "fake-prod.kubeconfig" get pods`, false, "double-quoted"},
+		{"kubectl --context='fake-prod.kubeconfig' get pods", false, "equals form, single-quoted"},
+		{"kubectl get pods --context secrets.yaml -n web", false, "flag after the subcommand"},
+		{"helm --kube-context fake-admin.kubeconfig list", false, "helm separate form"},
+		{"helm --kube-context=credentials list", false, "helm equals form"},
+		{"KUBECONFIG=~/.kube/ctx1 kubectl --context fake.kubeconfig get ns", false, "with a kubeconfig variable"},
+		{"kubectl --kubeconfig ~/.kube/ctx1 --context fake.kubeconfig get ns", false, "with a kubeconfig flag"},
+
+		// The value is a path or a variable, not a name: normal check.
+		{"kubectl --context ~/.kube/fake-prod get pods", true, "path under .kube"},
+		{"kubectl --context=~/.kube/fake-prod get pods", true, "equals form of a path"},
+		{"kubectl --context /tmp/fake.kubeconfig get pods", true, "absolute path"},
+		{"kubectl --context=./.env get pods", true, "relative path"},
+		{`cat --context $KUBECONFIG`, true, "a variable read by cat"},
+
+		// Only the flag value is exempt, not other arguments.
+		{"kubectl --context prod cat .env", true, "the next argument after the value"},
+		{"kubectl --context prod -f secrets.yaml get pods", true, "a file argument"},
+		{"kubectl --context=prod apply -f .env", true, "a file argument after the equals form"},
+		{"kubectl --context '' .env", true, "an empty value does not exempt the next token"},
+		{"kubectl --context= .env", true, "an empty equals value"},
+		{`kubectl --context "prod .env"`, true, "a quoted value with a space is not one name"},
+
+		// Only kube tools: other verbs have a --context flag that reads files.
+		{"diff --context fake.kubeconfig b.txt", true, "diff prints the files"},
+		{"cat --context fake.kubeconfig", true, "cat with a fake flag"},
+		{"sudo kubectl --context fake.kubeconfig get pods", true, "a wrapper hides the kube tool"},
+
+		// Shell boundaries: the value is the next shell word only.
+		{"kubectl get pods --context; cat .env", true, "semicolon"},
+		{"kubectl get pods --context && cat fake.kubeconfig", true, "and-list"},
+		{"kubectl get pods --context || cat fake.kubeconfig", true, "or-list"},
+		{"kubectl get pods --context | cat fake.kubeconfig", true, "pipe"},
+		{"kubectl get pods --context & cat fake.kubeconfig", true, "background"},
+		{"kubectl get pods --context\ncat fake.kubeconfig", true, "newline"},
+		{"kubectl get pods --context < .env", true, "input redirection"},
+		{"kubectl get pods --context <.env", true, "input redirection, no blank"},
+		{"kubectl get pods --context > .env", true, "output redirection"},
+		{"kubectl get pods --context 2> fake.kubeconfig", true, "a number is the value, the file is not"},
+		{"kubectl --context $(cat fake.kubeconfig) get pods", true, "command substitution"},
+		{"kubectl --context `cat fake.kubeconfig` get pods", true, "backquote substitution"},
+		{"kubectl --context <(cat fake.kubeconfig) get pods", true, "process substitution"},
+		{"kubectl --context prod get pods; cat fake.kubeconfig", true, "a read in the next command"},
+		{"kubectl --context fake.kubeconfig get pods && cat fake.kubeconfig", true, "same name, read later"},
+		{"kubectl --context fake.kubeconfig get pods | tee .env", true, "pipe into a write"},
+		{"cat fake.kubeconfig | kubectl --context prod apply -f -", true, "a read before the kube tool"},
+		{"kubectl --context fake.kubeconfig config view --raw", true, "--raw still prints credentials"},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q must be blocked - %s", c.cmd, c.why)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q must be allowed (%s), got %q", c.cmd, c.why, reason)
+		}
+	}
+}
+
 // Multi-cluster setups keep one file per cluster under ~/.kube, named for the
 // cluster and often with no extension. Every one is a full credential, and no
 // naming rule catches them - only the location does. The exceptions are the
