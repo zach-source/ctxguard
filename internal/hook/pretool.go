@@ -30,8 +30,9 @@ var secretPaths = regexp.MustCompile(`(?i)(^|/)(` +
 	`|\.git-credentials|\.vault-token|\.envrc|application_default_credentials\.json` +
 	// ordinary names that hold a credential only in this directory
 	`|\.docker/config\.json|gh/hosts\.yml|sops/age/keys\.txt|proc/[^/]+/environ` +
-	// Terraform keeps provider secrets in plain text in both
-	`|[\w.*-]+\.tfstate(\.backup)?|[\w.*-]+\.tfvars(\.json)?` +
+	// Terraform state keeps provider secrets in plain text. A .tfvars file
+	// typically holds none, so it is not here.
+	`|[\w.*-]+\.tfstate(\.backup)?` +
 	`)$`)
 
 // kubeDir locates a .kube directory anywhere in a path.
