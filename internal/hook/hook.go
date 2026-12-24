@@ -1,6 +1,6 @@
-// Package hook implements the two Claude Code hook events ctxguard serves.
+// Package hook implements the Claude Code hook events ctxguard serves.
 //
-// Both exist because a tool result is permanent: it goes to the API, into the
+// They exist because a tool result is permanent: it goes to the API, into the
 // transcript on disk, and into every summary and compaction after it. There is
 // no un-reading. PreToolUse is the last point where a call can be refused;
 // PostToolUse is the last point where its output can be rewritten.
@@ -20,6 +20,8 @@ type Payload struct {
 	ToolName      string          `json:"tool_name"`
 	ToolInput     map[string]any  `json:"tool_input"`
 	ToolResponse  json.RawMessage `json:"tool_response"`
+	Error         string          `json:"error"` // PostToolUseFailure only
+	Cwd           string          `json:"cwd"`
 }
 
 // Event returns the event to handle. hook_event_name is authoritative; when it
@@ -35,9 +37,9 @@ func (p Payload) Event() string {
 	return "PreToolUse"
 }
 
-// allowed reports whether text contains any CTXGUARD_ALLOW substring. One
-// escape hatch shared by both events: a fixture directory that looks like
-// credentials, a command that must be permitted to name a key file.
+// allowed reports whether text contains any CTXGUARD_ALLOW substring. The text
+// is one path, or the part of a command that matched a rule, never the whole
+// command: `ls testdata/ && cat .env` must not pass because of testdata/.
 func allowed(text string) bool {
 	for _, a := range strings.Split(os.Getenv("CTXGUARD_ALLOW"), ",") {
 		if a = strings.TrimSpace(a); a != "" && strings.Contains(text, a) {

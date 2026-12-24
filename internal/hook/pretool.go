@@ -27,6 +27,11 @@ var secretPaths = regexp.MustCompile(`(?i)(^|/)(` +
 	// .kube/ files are matched by location instead - see kubeCredential
 	`|([\w.-]+\.)?kubeconfig` +
 	`|secrets?\.(ya?ml|json|toml|env)` +
+	`|\.git-credentials|\.vault-token|\.envrc|application_default_credentials\.json` +
+	// ordinary names that hold a credential only in this directory
+	`|\.docker/config\.json|gh/hosts\.yml|sops/age/keys\.txt|proc/[^/]+/environ` +
+	// Terraform keeps provider secrets in plain text in both
+	`|[\w.*-]+\.tfstate(\.backup)?|[\w.*-]+\.tfvars(\.json)?` +
 	`)$`)
 
 // kubeDir locates a .kube directory anywhere in a path.
@@ -56,20 +61,63 @@ func kubeCredential(path string) bool {
 // .env.example and friends are templates - blocking them is pure friction.
 var templateSuffix = regexp.MustCompile(`(?i)\.(example|sample|template|dist|tmpl)$`)
 
+// globMeta are the characters that make a shell word a glob.
+const globMeta = "*?[]"
+
+// globSamples are credential names that a glob can expand to.
+var globSamples = []string{
+	".env", ".env.local", ".envrc", ".netrc", ".npmrc", ".pgpass", ".pypirc",
+	".git-credentials", ".vault-token", "credentials", "credentials.json",
+	"id_rsa", "id_ed25519", "kubeconfig", "secrets.yaml", "secrets.json",
+}
+
+// credentialDirs are directories where even a bare "*" finds a credential.
+var credentialDirs = map[string]bool{".ssh": true, ".aws": true}
+
+// globReaches reports whether the last part of path is a glob that can expand
+// to a credential name.
+//
+// ponytail: outside credentialDirs the glob must start with two literal
+// characters. `cat *` can print a credential, but `wc -l *` is too common to
+// block. PostToolUse still redacts what comes back.
+func globReaches(path string) bool {
+	dir, base := filepath.Split(path)
+	literal := strings.IndexAny(base, globMeta)
+	if literal < 0 || (literal < 2 && !credentialDirs[filepath.Base(dir)]) {
+		return false
+	}
+	for _, name := range globSamples {
+		if ok, _ := filepath.Match(base, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// verbStart matches the text before a verb: the start of a command, then any
+// wrapper or keyword, then the directory of the program. A "(" after a letter
+// is a function call in other code, not a subshell.
+const verbStart = "(?:^|[;&|\n`]|(?:^|[\\s$<;&|\"])\\(|\\{\\s)\\s*" +
+	`(?:(?:sudo|doas|command|exec|nohup|time|then|do|else)\s+(?:-\S+\s+)*)*(?:/\S*/)?`
+
+// verbEnd matches the end of a command that has no more arguments.
+const verbEnd = "\\s*(?:$|[;&|)\n`]|\\d?>)"
+
 // Shell that dumps the environment wholesale. Bare `env`/`printenv` only -
 // `env FOO=1 cmd` sets a variable and prints nothing.
 var commandPatterns = []struct {
 	re  *regexp.Regexp
 	why string
 }{
-	{regexp.MustCompile(`(^|[;&|]\s*)(env|printenv)\s*($|[;&|>])`), "dumps the whole environment"},
-	{regexp.MustCompile(`(^|[;&|]\s*)export\s+-p\b`), "dumps exported variables"},
+	{regexp.MustCompile(verbStart + `(env|printenv)(\s+(-0|--null))?` + verbEnd), "dumps the whole environment"},
+	{regexp.MustCompile(verbStart + `export\s+-p\b`), "dumps exported variables"},
+	{regexp.MustCompile(verbStart + `(export|set|(declare|typeset)(\s+-[px]+)?)` + verbEnd), "dumps the shell variables"},
 	{regexp.MustCompile(`\bsecurity\s+find-(generic|internet)-password\b.*\s-w\b`), "prints a keychain secret"},
 	{regexp.MustCompile(`\bhistory\b\s*($|[;&|>])`), "shell history often contains pasted secrets"},
 	// `kubectl config view` alone redacts the credentials; --raw is the flag
 	// that prints them. Nothing else in the command names a file, so this is
 	// the only place the read can be seen.
-	{regexp.MustCompile(`\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--raw\b`), "prints the kube config credentials in full"},
+	{regexp.MustCompile(`\b(kubectl|kubecolor|oc)\b[^;&|]*\bconfig\s+view\b[^;&|]*--raw\b`), "prints the kube config credentials in full"},
 }
 
 // Tools whose result is file content the model then sees.
@@ -82,7 +130,8 @@ var readTools = map[string]bool{
 // braces are in the set so an assignment (KUBECONFIG=a:b) and a braced
 // reference (${KUBECONFIG}) each stay one token: split apart, the variable
 // NAME reads as a file name and setting a variable looks like reading a file.
-var commandToken = regexp.MustCompile(`[\w./~$@{}=:-]+`)
+// The glob characters are in the set so `~/.ssh/*` stays one token too.
+var commandToken = regexp.MustCompile(`[\w./~$@{}=:*?\[\]-]+`)
 
 // plumbing tokens bind a path to a tool that consumes it rather than naming
 // something to read: a VAR=path assignment, or --kubeconfig=path. Any variable
@@ -188,6 +237,13 @@ var patternFromFile = regexp.MustCompile(`\s(-\w*f|--from-file|--file|-g|--glob|
 var messageArg = regexp.MustCompile(`(\bgit\s[^;&|\n]*?\s-a?m|--message|--body|--title|--notes|--prompt` +
 	`|\bclaude(?:\s[^;&|\n]*?)?\s(?:-p|--print))(=|\s+)(` + quoted + `)`)
 
+// messageArg finds only the first message of a git command. gitCommand and
+// gitMessage find the others.
+var (
+	gitCommand = regexp.MustCompile(`\bgit\s(?:[^;&|\n'"]|` + quoted + `)*`)
+	gitMessage = regexp.MustCompile(`(\s-a?m)(=|\s+)(` + quoted + `)`)
+)
+
 // heredoc finds the start of a heredoc and its delimiter.
 var heredoc = regexp.MustCompile(`<<-?\s*['"]?(\w+)['"]?`)
 
@@ -204,6 +260,9 @@ var runsCode = regexp.MustCompile(`(^|[;&|(\n]\s*)(sh|bash|zsh|dash|python[\d.]*
 func withoutText(command string) string {
 	command = withoutHeredocs(command)
 	command = blankArgs(command, messageArg, nil)
+	command = gitCommand.ReplaceAllStringFunc(command, func(git string) string {
+		return blankArgs(git, gitMessage, nil)
+	})
 	return blankArgs(command, patternArg, patternFromFile.MatchString)
 }
 
@@ -237,17 +296,51 @@ func withoutHeredocs(command string) string {
 	return out
 }
 
+// lastCommand returns the text of the last command in s.
+func lastCommand(s string) string {
+	s = strings.ReplaceAll(s, "\\\n", " ") // a continued line is one command
+	return s[strings.LastIndexAny(s, ";&|(`\n")+1:]
+}
+
 // verbBefore returns the verb of the last command in s, after any VAR=value.
 func verbBefore(s string) string {
-	if i := strings.LastIndexAny(s, ";&|(`"); i >= 0 {
-		s = s[i+1:]
-	}
-	for _, f := range strings.Fields(s) {
+	for _, f := range strings.Fields(lastCommand(s)) {
 		if !plumbing.MatchString(f) {
 			return filepath.Base(f)
 		}
 	}
 	return ""
+}
+
+// nameOnly finds a command that uses the name of a file and prints none of its
+// content. A keyword such as "if" can come before it.
+var nameOnly = regexp.MustCompile(`^\s*(?:(?:if|elif|while|until|then|do|else|!)\s+)*` +
+	`(?:ls|rm|stat|test|\[|\[\[|chmod|chown|touch|echo|printf|find|git\s+(?:check-ignore|ls-files|rm))\s`)
+
+// passesNames finds text that gives a file name to another command: find -exec,
+// or the last argument of the command before.
+var passesNames = regexp.MustCompile(`\s-(exec|ok)|\$_|!\$`)
+
+// pipe is a single "|", not "||".
+var pipe = regexp.MustCompile(`(^|[^|])\|([^|]|$)`)
+
+// printsNoContent reports whether the token at loc is an argument of a nameOnly
+// command. The answer is false if the shell can give the name to a command that
+// opens the file: in a substitution, before a pipe, or when the line runs code.
+//
+// ponytail: this is not a shell parser. Each doubtful form keeps the block, so
+// `(cd app && ls .env)` and `ls .env | wc -l` stay blocked.
+func printsNoContent(scan string, loc []int) bool {
+	before := scan[:loc[0]]
+	command := lastCommand(before)
+	// An odd quote means that the separator was inside a string. A quote at
+	// the end only opens the token.
+	quotes := strings.TrimRight(command, `'"`)
+	return nameOnly.MatchString(command) &&
+		strings.Count(quotes, "'")%2 == 0 && strings.Count(quotes, `"`)%2 == 0 &&
+		!strings.ContainsAny(before, "()`") &&
+		!pipe.MatchString(scan[loc[1]:]) &&
+		!passesNames.MatchString(scan) && !runsCode.MatchString(scan)
 }
 
 // blankArgs replaces the last group of each match of re with an empty quoted
@@ -281,23 +374,60 @@ func reads(command, token, previous string) bool {
 	// A colon separates paths in a mount or a KUBECONFIG list, so the parts
 	// are what name a file, not the token.
 	for _, part := range strings.Split(token, ":") {
-		if secretPath(strings.ReplaceAll(part, "~", "")) {
+		if secretPath(part) {
 			return true
+		}
+	}
+	// `*.env` and `$KUBECONFIG*` name a credential in the text around the glob.
+	if strings.ContainsAny(token, globMeta) && !allowed(token) {
+		for _, piece := range strings.FieldsFunc(token, func(r rune) bool { return strings.ContainsRune(globMeta, r) }) {
+			if reads(command, piece, "") {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// secretPath reports whether path names a credential file.
+// secretPath reports whether path names a credential file, directly or through
+// a symlink.
 func secretPath(path string) bool {
-	if path == "" || allowed(path) {
+	if path == "" {
 		return false
 	}
+	// testdata/../.env is not in testdata/.
+	if allowed(path) && (!strings.Contains(path, "..") || allowed(filepath.Clean(path))) {
+		return false
+	}
+	if namesSecret(path) {
+		return true
+	}
+	target, err := filepath.EvalSymlinks(expandHome(path))
+	return err == nil && !allowed(target) && namesSecret(target)
+}
+
+// namesSecret judges path by its name, and a .pem file also by its content.
+func namesSecret(path string) bool {
 	path = strings.TrimRight(path, "/")
 	if templateSuffix.MatchString(path) {
 		return false
 	}
-	return (secretPaths.MatchString(path) && !publicCert(path)) || kubeCredential(path)
+	name := strings.ReplaceAll(path, "~", "") // .env~ is a backup of .env
+	return (secretPaths.MatchString(name) && !publicCert(expandHome(path))) ||
+		kubeCredential(path) || globReaches(path)
+}
+
+// expandHome replaces a home directory prefix as the shell does.
+//
+// ponytail: other variables, and a `cd` earlier in the command, are not
+// followed. For such a path only the name decides.
+func expandHome(path string) string {
+	for _, prefix := range []string{"~/", "$HOME/", "${HOME}/"} {
+		if rest, ok := strings.CutPrefix(path, prefix); ok {
+			return filepath.Join(os.Getenv("HOME"), rest)
+		}
+	}
+	return path
 }
 
 // certName and keyName judge a .pem file by its base name when the hook
@@ -319,9 +449,12 @@ func publicCert(path string) bool {
 	if !strings.EqualFold(filepath.Ext(path), ".pem") {
 		return false
 	}
-	if body, err := os.ReadFile(path); err == nil {
-		return bytes.Contains(body, []byte("-----BEGIN CERTIFICATE-----")) &&
-			!bytes.Contains(body, []byte("PRIVATE KEY"))
+	// Only a regular file: a read of a FIFO does not return.
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		if body, err := os.ReadFile(path); err == nil {
+			return bytes.Contains(body, []byte("-----BEGIN CERTIFICATE-----")) &&
+				!bytes.Contains(body, []byte("PRIVATE KEY"))
+		}
 	}
 	name := filepath.Base(path)
 	return certName.MatchString(name) && !keyName.MatchString(name)
@@ -350,9 +483,6 @@ func PreToolUse(p Payload) string {
 
 	if p.ToolName == "Bash" {
 		command, _ := p.ToolInput["command"].(string)
-		if command == "" || allowed(command) {
-			return ""
-		}
 		scan := withoutText(command)
 		var prev []int
 		for _, loc := range commandToken.FindAllStringIndex(scan, -1) {
@@ -360,14 +490,16 @@ func PreToolUse(p Payload) string {
 			if prev != nil {
 				previous = scan[prev[0]:prev[1]]
 			}
-			if !contextName(scan, prev, loc) && reads(scan, token, previous) {
+			if !contextName(scan, prev, loc) && !printsNoContent(scan, loc) && reads(scan, token, previous) {
 				return fmt.Sprintf("the command reads %s, which holds credentials", token)
 			}
 			prev = loc
 		}
 		for _, p := range commandPatterns {
-			if p.re.MatchString(scan) {
-				return "the command " + p.why
+			for _, match := range p.re.FindAllString(scan, -1) {
+				if !allowed(match) {
+					return "the command " + p.why
+				}
 			}
 		}
 	}

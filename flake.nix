@@ -32,7 +32,8 @@
 
             vendorHash = "sha256-OWan5lGVo8ZGQXNHuyiHJLBesiON0zrBJ0bLqa5poaY=";
 
-            subPackages = [ "cmd/ctxguard" ];
+            # No subPackages: that would limit the check phase to cmd/ctxguard and
+            # skip the tests in internal/hook.
             ldflags = [
               "-s"
               "-w"
