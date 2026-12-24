@@ -5,14 +5,15 @@ A Claude Code hook that keeps secrets out of the model's context.
 Anything a tool returns is permanent. It goes to the API, into the transcript on
 disk, and into every summary and compaction after it. There is no un-reading —
 `PostToolUse` exit 2 fires *after* the content has already landed. So ctxguard
-works at the only two points that can still change the outcome:
+works at the only points that can still change the outcome:
 
 | Event | What it does |
 |---|---|
 | `PreToolUse` | Refuses calls that target a credential file, in any tool **and in Bash** — `cat .env`, `env`, `cat ~/.ssh/id_ed25519` all bypass `Read` entirely, which is the hole `permissions.deny` cannot close. |
 | `PostToolUse` | Scans the result and returns `updatedToolOutput` with every secret replaced by `[redacted:<hash>]` — the backstop for leaks no rule can predict from the input: a token echoed in a stack trace, `kubectl get secret -o yaml`, a config dump. |
+| `PostToolUseFailure` | Scans the error text of a failed call. Claude Code does not let a hook replace that text, so **this event does not redact**. ctxguard warns you and Claude that the text holds a secret. |
 
-One binary serves both; the payload says which event it is.
+One binary serves all three; the payload says which event it is.
 
 ## Why a hash instead of `***`
 
@@ -58,6 +59,10 @@ inputs.ctxguard.url = "github:zach-source/ctxguard";
     "PostToolUse": [{
       "matcher": "",
       "hooks": [{ "type": "command", "command": "ctxguard", "timeout": 15 }]
+    }],
+    "PostToolUseFailure": [{
+      "matcher": "",
+      "hooks": [{ "type": "command", "command": "ctxguard", "timeout": 15 }]
     }]
   }
 }
@@ -67,7 +72,7 @@ inputs.ctxguard.url = "github:zach-source/ctxguard";
 
 | Variable | Effect |
 |---|---|
-| `CTXGUARD_ALLOW` | Comma-separated path/command substrings to exempt, e.g. `tests/fixtures/,testdata/` |
+| `CTXGUARD_ALLOW` | Comma-separated substrings of the paths to exempt, e.g. `tests/fixtures/,testdata/`. It exempts the path that matches, not the whole command |
 | `CTXGUARD_SALT` | Salt for the redaction hash |
 | `CTXGUARD_DISABLE_REDACT=1` | Pass tool output through untouched |
 | `CTXGUARD_DEBUG=1` | Log decisions to stderr |
@@ -80,13 +85,19 @@ turn the guard off. Same reasoning behind `.env.example` and friends staying
 readable, and behind the path pattern being anchored at a path boundary so
 `environment.nix` and `keyring.py` are never touched.
 
+Commands that use only the name of a file: `ls`, `rm`, `stat`, `test`, `chmod`,
+`chown`, `touch`, `echo`, `printf`, `find` and `git check-ignore|ls-files|rm`.
+ctxguard still blocks them if the name can go to a command that opens the file:
+before a pipe, in a substitution, or with `find -exec`.
+
 ## Failure behaviour
 
 It fails open, always: unparsable payload, missing scanner, scan error, or a
 replacement that would corrupt the JSON — the tool call proceeds untouched. A
 hook that breaks tool calls gets disabled, and a disabled guard protects
-nothing. The one exception is the corrupt-JSON case, where the original result
-is kept *and* Claude is told on stderr that the value is sensitive.
+nothing. In two cases it also gives a warning. If a secret cannot be replaced,
+Claude is told that the value is sensitive. If the scanner does not start, you
+see a message that tool output is not redacted.
 
 ## Development
 

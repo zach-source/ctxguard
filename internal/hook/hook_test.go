@@ -185,6 +185,85 @@ func TestColonSeparatedPaths(t *testing.T) {
 	}
 }
 
+// A kube context flag takes a context name, a key in the kubeconfig. Teams
+// often name a context for its file, so the name can look like a secret path.
+// The exemption covers only that one value. A path, a variable, another
+// argument, or a read in another command segment still gets the normal check.
+func TestKubeContextFlag(t *testing.T) {
+	for _, c := range []struct {
+		cmd   string
+		block bool
+		why   string
+	}{
+		// Default context: no flag, kubectl uses current-context.
+		{"kubectl get pods", false, "default context"},
+		{"KUBECONFIG=~/.kube/ctx1 kubectl get pods -A", false, "default context from a kubeconfig"},
+		{"kubectl config current-context", false, "prints the context name"},
+		{"helm list", false, "default context for helm"},
+
+		// Explicit context, separate and equals forms, quoted and not.
+		{"kubectl --context prod get pods", false, "plain name"},
+		{"kubectl --context=prod get pods", false, "equals form"},
+		{"kubectl --context fake-prod.kubeconfig get pods", false, "a name that looks like a file"},
+		{"kubectl --context=fake-prod.kubeconfig get pods", false, "equals form of the same"},
+		{`kubectl --context "fake-prod.kubeconfig" get pods`, false, "double-quoted"},
+		{"kubectl --context='fake-prod.kubeconfig' get pods", false, "equals form, single-quoted"},
+		{"kubectl get pods --context secrets.yaml -n web", false, "flag after the subcommand"},
+		{"helm --kube-context fake-admin.kubeconfig list", false, "helm separate form"},
+		{"helm --kube-context=credentials list", false, "helm equals form"},
+		{"KUBECONFIG=~/.kube/ctx1 kubectl --context fake.kubeconfig get ns", false, "with a kubeconfig variable"},
+		{"kubectl --kubeconfig ~/.kube/ctx1 --context fake.kubeconfig get ns", false, "with a kubeconfig flag"},
+
+		// The value is a path or a variable, not a name: normal check.
+		{"kubectl --context ~/.kube/fake-prod get pods", true, "path under .kube"},
+		{"kubectl --context=~/.kube/fake-prod get pods", true, "equals form of a path"},
+		{"kubectl --context /tmp/fake.kubeconfig get pods", true, "absolute path"},
+		{"kubectl --context=./.env get pods", true, "relative path"},
+		{`cat --context $KUBECONFIG`, true, "a variable read by cat"},
+
+		// Only the flag value is exempt, not other arguments.
+		{"kubectl --context prod cat .env", true, "the next argument after the value"},
+		{"kubectl --context prod -f secrets.yaml get pods", true, "a file argument"},
+		{"kubectl --context=prod apply -f .env", true, "a file argument after the equals form"},
+		{"kubectl --context '' .env", true, "an empty value does not exempt the next token"},
+		{"kubectl --context= .env", true, "an empty equals value"},
+		{`kubectl --context "prod .env"`, true, "a quoted value with a space is not one name"},
+
+		// Only kube tools: other verbs have a --context flag that reads files.
+		{"diff --context fake.kubeconfig b.txt", true, "diff prints the files"},
+		{"cat --context fake.kubeconfig", true, "cat with a fake flag"},
+		{"sudo kubectl --context fake.kubeconfig get pods", true, "a wrapper hides the kube tool"},
+
+		// Shell boundaries: the value is the next shell word only.
+		{"kubectl get pods --context; cat .env", true, "semicolon"},
+		{"kubectl get pods --context && cat fake.kubeconfig", true, "and-list"},
+		{"kubectl get pods --context || cat fake.kubeconfig", true, "or-list"},
+		{"kubectl get pods --context | cat fake.kubeconfig", true, "pipe"},
+		{"kubectl get pods --context & cat fake.kubeconfig", true, "background"},
+		{"kubectl get pods --context\ncat fake.kubeconfig", true, "newline"},
+		{"kubectl get pods --context < .env", true, "input redirection"},
+		{"kubectl get pods --context <.env", true, "input redirection, no blank"},
+		{"kubectl get pods --context > .env", true, "output redirection"},
+		{"kubectl get pods --context 2> fake.kubeconfig", true, "a number is the value, the file is not"},
+		{"kubectl --context $(cat fake.kubeconfig) get pods", true, "command substitution"},
+		{"kubectl --context `cat fake.kubeconfig` get pods", true, "backquote substitution"},
+		{"kubectl --context <(cat fake.kubeconfig) get pods", true, "process substitution"},
+		{"kubectl --context prod get pods; cat fake.kubeconfig", true, "a read in the next command"},
+		{"kubectl --context fake.kubeconfig get pods && cat fake.kubeconfig", true, "same name, read later"},
+		{"kubectl --context fake.kubeconfig get pods | tee .env", true, "pipe into a write"},
+		{"cat fake.kubeconfig | kubectl --context prod apply -f -", true, "a read before the kube tool"},
+		{"kubectl --context fake.kubeconfig config view --raw", true, "--raw still prints credentials"},
+	} {
+		reason := pre(t, "Bash", map[string]any{"command": c.cmd})
+		switch {
+		case c.block && reason == "":
+			t.Errorf("Bash %q must be blocked - %s", c.cmd, c.why)
+		case !c.block && reason != "":
+			t.Errorf("Bash %q must be allowed (%s), got %q", c.cmd, c.why, reason)
+		}
+	}
+}
+
 // Multi-cluster setups keep one file per cluster under ~/.kube, named for the
 // cluster and often with no extension. Every one is a full credential, and no
 // naming rule catches them - only the location does. The exceptions are the
@@ -499,5 +578,343 @@ func TestGitleaksFindsAndIgnores(t *testing.T) {
 	}
 	if got := g.Secrets("the quick brown fox jumps over the lazy dog"); len(got) != 0 {
 		t.Errorf("prose must not be flagged: %v", got)
+	}
+}
+
+// GitLab tokens go through the whole path - real scanner, real rewrite - and
+// none of them may survive into the result. Routable PATs are the default
+// format since GitLab 17; the dot-suffixed tail is the part a short-match
+// replacement would leave behind.
+func TestGitlabTokensAreRedacted(t *testing.T) {
+	g, err := NewGitleaks()
+	if err != nil {
+		t.Skipf("gitleaks unavailable: %v", err)
+	}
+	body := "Zq8vR2mK7pL4xN9wT3bY6cH1"
+	tokens := map[string]string{
+		"pat":      "glpat-" + body[:20],
+		"routable": "glpat-" + body + "Fj5d.01" + "k3m9p2q",
+		"runner":   "glrt-" + body[:20],
+		"deploy":   "gldt-" + body[:20],
+		"job":      "glcbt-64_" + body[:20],
+		"feed":     "glft-" + body[:20],
+		"session":  "_gitlab_session=" + strings.ToLower(body[:16]+body[:16]),
+	}
+	for name, tok := range tokens {
+		resp, _ := json.Marshal(map[string]string{"stdout": "remote: token " + tok + "\n"})
+		r := PostToolUse(resp, g)
+		if r.Count == 0 || r.Updated == nil {
+			t.Errorf("%s: %q was not detected", name, tok)
+			continue
+		}
+		if strings.Contains(string(r.Updated), tok) || strings.Contains(string(r.Updated), body[:20]) {
+			t.Errorf("%s: secret survived redaction: %s", name, r.Updated)
+		}
+	}
+}
+
+// checkBash runs each command through the guard. The map value says whether
+// the guard must block it.
+func checkBash(t *testing.T, cases map[string]bool) {
+	t.Helper()
+	for cmd, block := range cases {
+		reason := pre(t, "Bash", map[string]any{"command": cmd})
+		switch {
+		case block && reason == "":
+			t.Errorf("Bash %q must be blocked", cmd)
+		case !block && reason != "":
+			t.Errorf("Bash %q must be allowed, got %q", cmd, reason)
+		}
+	}
+}
+
+func TestEnvironmentDumpForms(t *testing.T) {
+	checkBash(t, map[string]bool{
+		"cd /x\nenv":                       true,
+		"cd /x\nprintenv\nls":              true,
+		"sudo env":                         true,
+		"sudo -E env | sort":               true,
+		"/usr/bin/env":                     true,
+		"env -0":                           true,
+		"env 2>/dev/null":                  true,
+		"(env)":                            true,
+		"echo $(env)":                      true,
+		"echo `env`":                       true,
+		"{ env; }":                         true,
+		"export":                           true,
+		"export -p | grep AWS":             true,
+		"declare -p":                       true,
+		"declare -x | sort":                true,
+		"typeset -px":                      true,
+		"set":                              true,
+		"set | grep AWS":                   true,
+		"cat /proc/self/environ":           true,
+		"tr '\\0' '\\n' < /proc/1/environ": true,
+		"oc config view --raw":             true,
+		"kubecolor config view --raw":      true,
+
+		"env FOO=1 make test":         false,
+		"cd /x\nenv FOO=1 make test":  false,
+		"echo ${env}":                 false,
+		"node -e 'main(env)'":         false,
+		"export FOO=1":                false,
+		"declare -x FOO=1":            false,
+		"set -euo pipefail\nmake":     false,
+		"set -e; make":                false,
+		"kubectl config view":         false,
+		"cat env/README.md":           false,
+		"git checkout env && make":    false,
+		"ls /proc/self/environ-notes": false,
+	})
+}
+
+func TestBashGlobsReachCredentials(t *testing.T) {
+	checkBash(t, map[string]bool{
+		"cat ~/.ssh/*":        true,
+		"cat ~/.ssh/id_*":     true,
+		"cat ~/.aws/*":        true,
+		"cat ~/.kube/*":       true,
+		"cat .en?":            true,
+		"cat .en[v]":          true,
+		"cat .e*":             true,
+		"cat .env*":           true,
+		"cat .env.*":          true,
+		"cat certs/*.key":     true,
+		"cat ~/.s*/id_rsa":    true,
+		"head cred*":          true,
+		"cat *.env":           true,
+		"cat ~/.ssh/*.pub":    false,
+		"wc -l *":             false,
+		"cat src/*":           false,
+		"cat *.json":          false,
+		"cat *.yaml":          false,
+		"cat .github/*.yml":   false,
+		"cat ~/.kube/cache/*": false,
+		"echo ${arr[0]}":      false,
+	})
+}
+
+func TestMoreCredentialFiles(t *testing.T) {
+	for path, block := range map[string]bool{
+		"~/.git-credentials":     true,
+		"~/.vault-token":         true,
+		".envrc":                 true,
+		"~/.docker/config.json":  true,
+		"~/.config/gh/hosts.yml": true,
+		"~/.config/gcloud/application_default_credentials.json": true,
+		"~/.config/sops/age/keys.txt":                           true,
+		"terraform.tfstate":                                     true,
+		"terraform.tfstate.backup":                              true,
+		"envs/prod.tfvars":                                      false,
+		"envs/prod.auto.tfvars.json":                            false,
+
+		"app/config.json":         false,
+		"ansible/hosts.yml":       false,
+		"docs/keys.txt":           false,
+		".envrc.sample":           false,
+		"modules/tfvars/main.tf":  false,
+		"docs/git-credentials.md": false,
+	} {
+		reason := pre(t, "Read", map[string]any{"file_path": path})
+		if (reason != "") != block {
+			t.Errorf("Read %s: block must be %v, got %q", path, block, reason)
+		}
+	}
+}
+
+// The path the shell opens is what counts, not how the command spells it.
+func TestJudgesTheResolvedPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cert := "-----BEGIN CERTIFICATE-----\n"
+	for name, body := range map[string]string{
+		"server.pem":  cert,
+		"ca-cert.pem": cert + "-----BEGIN PRIVATE KEY-----\n",
+		".env":        "A=1\n",
+		"plain.txt":   "x\n",
+	} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{"notes.txt": ".env", "ok.txt": "plain.txt"} {
+		if err := os.Symlink(filepath.Join(home, target), filepath.Join(home, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(home)
+	checkBash(t, map[string]bool{
+		"cat ~/ca-cert.pem":       true, // the name says certificate, the content has a key
+		"cat $HOME/ca-cert.pem":   true,
+		"cat ${HOME}/ca-cert.pem": true,
+		"cat ~/server.pem":        false,
+		"cat $HOME/server.pem":    false,
+		"cat ~/notes.txt":         true,
+		"cat notes.txt":           true,
+		"cat ~/ok.txt":            false,
+		"cat .env~":               true, // an editor backup
+	})
+	if pre(t, "Read", map[string]any{"file_path": filepath.Join(home, "notes.txt")}) == "" {
+		t.Error("Read through a symlink to a credential must be blocked")
+	}
+}
+
+func TestAllowListCoversOnlyTheMatchedPath(t *testing.T) {
+	t.Setenv("CTXGUARD_ALLOW", "testdata/")
+	checkBash(t, map[string]bool{
+		"cat testdata/.env":               false,
+		"cat testdata/.env && ls":         false,
+		"ls testdata/ && cat .env":        true,
+		"cat testdata/.env .env":          true,
+		"cat testdata/../.env":            true,
+		"cp -v testdata/x:.env /tmp/file": true,
+		"ls testdata/; env":               true,
+	})
+}
+
+func TestCommandsThatPrintNoContent(t *testing.T) {
+	checkBash(t, map[string]bool{
+		"ls -la .env":                   false,
+		"rm .env":                       false,
+		"rm -f .env && make":            false,
+		"chmod 600 ~/.ssh/id_rsa":       false,
+		"touch .env":                    false,
+		"stat .env":                     false,
+		"[ -f .env ] && make":           false,
+		"if [ -f .env ]; then make; fi": false,
+		"[[ -f .env ]] || make":         false,
+		"test -f .env":                  false,
+		"echo .env >> .gitignore":       false,
+		"find . -name .env":             false,
+		"find . -name '*.pem'":          false,
+		"git check-ignore .env":         false,
+		"git rm --cached .env":          false,
+		"git ls-files .env":             false,
+		"cd app\nls .env":               false,
+
+		// The exemption covers one command, not the line.
+		"ls -la .env; cat .env":                 true,
+		"ls\ncat .env":                          true,
+		"rm x && cat .env":                      true,
+		"ls & cat .env":                         true,
+		"cat $(ls -a) .env":                     true,
+		"cat $(ls .env)":                        true,
+		"cat `ls .env`":                         true,
+		"echo $(cat .env)":                      true,
+		"echo \"$(cat .env)\"":                  true,
+		"echo $(<.env)":                         true,
+		"ls <(cat .env)":                        true,
+		"if ls; then cat .env; fi":              true,
+		"while read l; do echo $l; done < .env": true,
+		"{ ls; cat; } < .env":                   true,
+		"(ls; cat) < .env":                      true,
+		"case $1 in\nls ) cat .env;; esac":      true,
+		"cat \"a; ls b\" .env":                  true,
+		"sed 's/a;ls b/' .env":                  true,
+
+		// The name goes to a command that opens the file.
+		"ls .env | xargs cat":                       true,
+		"echo .env | while read f; do cat $f; done": true,
+		"find . -name .env | xargs cat":             true,
+		"find . -name .env -exec cat {} ;":          true,
+		"find . -name .env -execdir cat {} +":       true,
+		"ls .env && cat $_":                         true,
+		"echo 'cat .env' > x.sh; sh x.sh":           true,
+		"bash -c 'ls .env'":                         true,
+		"git diff .env":                             true,
+		"git show HEAD:.env":                        true,
+		"git status -v .env":                        true,
+		"sudo rm .env":                              true, // a wrapper hides the verb
+	})
+}
+
+func TestEveryGitMessageIsText(t *testing.T) {
+	checkBash(t, map[string]bool{
+		`git commit -m "one" -m "about prod.kubeconfig"`: false,
+		`git commit -m "one" -m "two" -m 'see .env'`:     false,
+		`git -C repo commit -am "one" -m "see .env"`:     false,
+		`git commit -m "one" -m "two" && cat .env`:       true,
+		`git commit -m "one" -m "$(cat .env)"`:           true,
+		`git commit -m "one" -F .env`:                    true,
+		`git commit -m "one"; mytool -m ".env"`:          true,
+	})
+}
+
+// JSON writes a newline as \n. The "n" then touches the secret and hides it
+// from a rule that starts at a word boundary, so the scan needs decoded text.
+func TestRedactsSecretsNextToAnEscape(t *testing.T) {
+	g := must(NewGitleaks())
+	for name, secret := range map[string]string{
+		"aws":    "AKI" + "AQ3XVZ7MTRWK2PLNB",
+		"stripe": "sk_" + "live_" + "51Hx8KzQmT7vNn2RbW9cLpY4",
+	} {
+		for _, format := range []string{"a\n%s\nb", "a\t%s\tb", "%s", "a %s b", "a\r\n%s\r\nb"} {
+			text := strings.Replace(format, "%s", secret, 1)
+			resp := must(json.Marshal(map[string]any{"file": map[string]any{"content": text}}))
+			r := PostToolUse(resp, g)
+			if r.Failed || r.Count != 1 || strings.Contains(string(r.Updated), secret) {
+				t.Errorf("%s in %q: count=%d failed=%v updated=%s", name, format, r.Count, r.Failed, r.Updated)
+			}
+		}
+	}
+}
+
+// Two-field findings need the JSON keys, so the serialized scan must stay.
+func TestRedactsAValueThatOnlyItsKeyGivesAway(t *testing.T) {
+	g := must(NewGitleaks())
+	secret := "x9Kq2mR7" + "tLp4WzN8bYv3Hc6J"
+	r := PostToolUse(json.RawMessage(`{"api_key":"`+secret+`"}`), g)
+	if r.Updated == nil || strings.Contains(string(r.Updated), secret) {
+		t.Errorf("the value must be redacted: %+v", r)
+	}
+}
+
+func TestRedactsMultilineSecretAndKeepsTheShape(t *testing.T) {
+	g := must(NewGitleaks())
+	key := "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("aB3xQ9zK7mW2pL5v\n", 8) + "-----END PRIVATE KEY-----"
+	resp := `{"z":1.50,"stdout":` + `"a <b>\n` + strings.ReplaceAll(key, "\n", `\n`) + `\nc"` + `,"a":12345678901234567890}`
+	r := PostToolUse(json.RawMessage(resp), g)
+	out := string(r.Updated)
+	if r.Failed || strings.Contains(out, "aB3xQ9zK7mW2pL5v") {
+		t.Fatalf("the key must be gone: %+v", r)
+	}
+	// Order, numbers and characters outside the secret do not change.
+	if !strings.HasPrefix(out, `{"z":1.50,"stdout":"a <b>\n[redacted:`) ||
+		!strings.HasSuffix(out, `]\nc","a":12345678901234567890}`) {
+		t.Errorf("the rest must not change: %s", out)
+	}
+}
+
+func TestSecretWithEscapedCharacters(t *testing.T) {
+	secret := `pa"ss\wo<rd`
+	resp := must(json.Marshal(map[string]string{"stdout": "x " + secret + " y"}))
+	r := PostToolUse(resp, stub{secret})
+	var got map[string]string
+	if err := json.Unmarshal(r.Updated, &got); err != nil || r.Failed {
+		t.Fatalf("must rewrite: %+v %v", r, err)
+	}
+	if got["stdout"] != "x "+token(secret)+" y" {
+		t.Errorf("got %q", got["stdout"])
+	}
+}
+
+// What can be redacted is redacted, and Claude is told about the rest.
+func TestPartialFailureStillRedacts(t *testing.T) {
+	r := redact(t, `{"stdout":"X","n":98765}`, stub{"X", "98765"})
+	if !r.Failed || strings.Contains(string(r.Updated), `"X"`) {
+		t.Fatalf("got %+v", r)
+	}
+	if out := string(must(r.Output())); !strings.Contains(out, "updatedToolOutput") || !strings.Contains(out, "sensitive") {
+		t.Errorf("must carry both the rewrite and the warning: %s", out)
+	}
+}
+
+// Claude does not see stderr from a hook that exits 0. The warning must be in
+// additionalContext.
+func TestFailureOutputReachesClaude(t *testing.T) {
+	out := string(must(redact(t, `{"stdout":"v"}`, stub{`"`}).Output()))
+	if !strings.Contains(out, "additionalContext") || !strings.Contains(out, "sensitive") ||
+		strings.Contains(out, "updatedToolOutput") {
+		t.Errorf("got %s", out)
 	}
 }
